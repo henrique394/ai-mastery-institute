@@ -1,0 +1,591 @@
+{
+ "id": "m07-a06",
+ "titulo": "Do zero ao telão: o Claude operando o seu sistema",
+ "chamada": "O passo a passo real, com cada tropeço, de ligar o Claude ao sistema de uma imobiliária e mostrar tudo ao vivo.",
+ "minutos": 60,
+ "nivel": 2,
+ "objetivo": "Ao final, você consegue publicar um servidor MCP remoto numa VPS, protegê-lo com HTTPS e segredo, conectá-lo ao Claude como conector personalizado e exibir as ações do agente num painel ao vivo, sabendo diagnosticar os erros mais comuns do caminho.",
+ "contexto": "Esta aula é o registro de uma implantação real, feita numa tarde, no sistema de gestão de locações de uma imobiliária de Goiânia (o case HAUT). O sistema já tinha uma API com chaves de agente; faltava o Claude conseguir usá-la de qualquer lugar, inclusive por voz no celular, sem depender de um computador ligado. O caminho passou por GitHub, VPS, terminal, certificado de segurança e configurações do Claude, e cada etapa teve pelo menos um tropeço. Os tropeços estão aqui de propósito: são exatamente os pontos em que quem nunca abriu uma tela preta trava. Os endereços e segredos dos exemplos são fictícios.",
+ "capitulos": [
+  {
+   "titulo": "O mapa do que vamos montar",
+   "blocks": [
+    {
+     "t": "p",
+     "text": "Antes de qualquer comando, vale enxergar o desenho inteiro. O Claude não entra no banco de dados nem clica nas telas do sistema. Ele conversa com um **servidor MCP**, um programa pequeno que traduz o pedido do modelo em chamadas à **API** que o sistema já tinha. A API continua sendo a porta oficial, com as mesmas permissões, limites e auditoria."
+    },
+    {
+     "t": "arch",
+     "titulo": "Do celular ao sistema de locações",
+     "layers": [
+      {
+       "nome": "Quem pede",
+       "nodes": [
+        {
+         "id": "pessoa",
+         "label": "Gestor no celular",
+         "tipo": "Voz ou texto",
+         "detalhe": "Fala com o Claude pelo aplicativo, em qualquer lugar. Não precisa de computador ligado."
+        },
+        {
+         "id": "claude",
+         "label": "Claude",
+         "tipo": "Modelo",
+         "detalhe": "Entende o pedido, escolhe a ferramenta e confirma com a pessoa antes de gravar qualquer coisa."
+        }
+       ]
+      },
+      {
+       "nome": "Ponte",
+       "nodes": [
+        {
+         "id": "conector",
+         "label": "Conector personalizado",
+         "tipo": "Configuração do Claude",
+         "detalhe": "Um endereço HTTPS cadastrado na conta. O caminho contém um segredo longo que funciona como senha."
+        },
+        {
+         "id": "nginx",
+         "label": "nginx com HTTPS",
+         "tipo": "Proxy",
+         "detalhe": "Recebe a conexão segura no site que já tinha cadeado e repassa só o caminho /mcp/ para o servidor MCP."
+        },
+        {
+         "id": "mcp",
+         "label": "Servidor MCP",
+         "tipo": "Node.js + systemd",
+         "detalhe": "Quatro ferramentas: situação, buscar, detalhar e executar operações. Roda como serviço e religa sozinho."
+        }
+       ]
+      },
+      {
+       "nome": "Sistema",
+       "nodes": [
+        {
+         "id": "api",
+         "label": "API do sistema",
+         "tipo": "REST",
+         "detalhe": "Valida a chave de agente, as áreas liberadas e o nível. Aprovação continua sendo sempre de uma pessoa."
+        },
+        {
+         "id": "painel",
+         "label": "Painel ao vivo",
+         "tipo": "Página só leitura",
+         "detalhe": "Mostra no telão cada ação do agente, sem dados pessoais."
+        }
+       ]
+      }
+     ],
+     "edges": [
+      [
+       "pessoa",
+       "claude",
+       "pede"
+      ],
+      [
+       "claude",
+       "conector",
+       "ferramentas"
+      ],
+      [
+       "conector",
+       "nginx",
+       "HTTPS"
+      ],
+      [
+       "nginx",
+       "mcp",
+       "/mcp/"
+      ],
+      [
+       "mcp",
+       "api",
+       "chave de agente"
+      ],
+      [
+       "mcp",
+       "painel",
+       "eventos"
+      ]
+     ]
+    },
+    {
+     "t": "callout",
+     "kind": "conceito",
+     "titulo": "O MCP não substitui a sua API",
+     "text": "Se o sistema já tem uma API bem feita, o servidor MCP é uma camada fina por cima dela. Toda regra de permissão continua no sistema. Isso permite desligar o agente sem tocar no sistema: basta revogar a chave ou ligar a pausa geral."
+    },
+    {
+     "t": "table",
+     "head": [
+      "Item",
+      "Para que serve",
+      "Onde se consegue"
+     ],
+     "rows": [
+      [
+       "Sistema hospedado com API",
+       "O agente precisa de um endereço na internet para conversar",
+       "Hospedagem (no case, uma VPS)"
+      ],
+      [
+       "Chave de agente",
+       "Identifica o agente na API, com áreas, nível e validade",
+       "Tela de acessos dos agentes do próprio sistema"
+      ],
+      [
+       "Repositório no GitHub",
+       "Guarda o código do servidor MCP",
+       "github.com"
+      ],
+      [
+       "Acesso root à VPS",
+       "Instalar e ligar o servidor MCP",
+       "Painel da hospedagem, console web"
+      ],
+      [
+       "Site com HTTPS",
+       "O Claude só aceita conectores em endereço seguro",
+       "Certificado já existente do site"
+      ]
+     ],
+     "legenda": "Checklist antes de começar."
+    }
+   ]
+  },
+  {
+   "titulo": "Passo 1: a chave de agente",
+   "blocks": [
+    {
+     "t": "p",
+     "text": "A chave é a credencial que o servidor MCP usa para falar com a API. No case, ela foi criada por um sócio na tela de acessos dos agentes, com o nome do uso (\"Claude celular\"), validade de 90 dias e as áreas marcadas uma a uma com o nível **consultar e gravar**."
+    },
+    {
+     "t": "callout",
+     "kind": "atencao",
+     "titulo": "A chave aparece uma única vez",
+     "text": "O sistema guarda só um resumo da chave, nunca a chave em si. Por isso ela é mostrada inteira apenas no momento da criação. No case, a chave foi copiada do texto na tela, que aparecia cortado com três pontinhos, e o que foi colado não funcionava. A saída foi revogar e criar outra, copiando pelo **botão de copiar** ao lado dela."
+    },
+    {
+     "t": "list",
+     "items": [
+      "Dê à chave o nome do uso, para a auditoria mostrar de onde veio cada ação.",
+      "Use validade curta (90 dias) e renove: chave que vaza morre sozinha.",
+      "Não leia a chave em voz alta, não mande por mensagem e não cole em documento.",
+      "Gravação só funciona depois que alguém com autoridade libera a produção dos agentes no sistema."
+     ]
+    }
+   ]
+  },
+  {
+   "titulo": "Passo 2: a tela preta da VPS",
+   "blocks": [
+    {
+     "t": "p",
+     "text": "Na Hostinger, o caminho é **VPS → Gerenciar → Console web**. Abre um terminal no navegador, já como usuário root, com o cursor piscando depois de algo como `root@srv000000:~#`. É ali que se cola cada comando, seguido de Enter."
+    },
+    {
+     "t": "table",
+     "head": [
+      "O que você quer",
+      "No terminal do navegador",
+      "Por quê"
+     ],
+     "rows": [
+      [
+       "Copiar um texto da tela",
+       "Selecionar com o mouse e apertar Ctrl + Insert",
+       "Ctrl + C não copia: ele cancela o comando em andamento"
+      ],
+      [
+       "Colar",
+       "Botão direito → Colar, ou Ctrl + Shift + V",
+       "Ctrl + V costuma não funcionar no terminal"
+      ],
+      [
+       "Limpar uma linha digitada errada",
+       "Ctrl + C",
+       "Cancela e devolve o cursor limpo"
+      ],
+      [
+       "Evitar",
+       "Ctrl + Shift + C",
+       "No navegador, abre a ferramenta de desenvolvedor"
+      ]
+     ],
+     "legenda": "Atalhos que mais confundem quem está começando."
+    },
+    {
+     "t": "callout",
+     "kind": "pratica",
+     "titulo": "Aviso de reinício necessário",
+     "text": "Ao instalar pacotes, o Ubuntu pode avisar que o sistema precisa ser reiniciado. Não reinicie no meio do expediente: o sistema da empresa roda nessa mesma máquina. O aviso não impede nada do que vem a seguir."
+    }
+   ]
+  },
+  {
+   "titulo": "Passo 3: baixar o código do GitHub",
+   "blocks": [
+    {
+     "t": "p",
+     "text": "O primeiro comando falhou com `git: comando não encontrado`: a VPS não tinha o Git instalado. Resolve-se com um comando e depois repete-se o clone."
+    },
+    {
+     "t": "code",
+     "lang": "bash",
+     "legenda": "Instalar o Git e baixar o ramo do conector para /opt.",
+     "code": "apt update && apt install -y git\ngit clone -b conector-mcp https://github.com/seu-usuario/seu-sistema /opt/conector-mcp"
+    },
+    {
+     "t": "p",
+     "text": "Como o repositório é **privado**, o GitHub pede usuário e senha. A senha normal da conta não serve: o Git exige um **token de acesso pessoal**."
+    },
+    {
+     "t": "flow",
+     "titulo": "A ordem certa no terminal",
+     "steps": [
+      {
+       "titulo": "Cole o comando de clonar",
+       "detalhe": "Só o comando, inteiro, e Enter. O token ainda não entra aqui."
+      },
+      {
+       "titulo": "Usuário",
+       "detalhe": "Quando aparecer Username, digite o seu usuário do GitHub e Enter."
+      },
+      {
+       "titulo": "Senha",
+       "detalhe": "Quando aparecer Password, cole o token. Nada aparece na tela, nem asterisco. Dê Enter mesmo assim."
+      },
+      {
+       "titulo": "Download",
+       "detalhe": "Linhas como Receiving objects mostram que deu certo."
+      }
+     ]
+    },
+    {
+     "t": "table",
+     "head": [
+      "Mensagem",
+      "Causa provável",
+      "O que fazer"
+     ],
+     "rows": [
+      [
+       "comando não encontrado, logo depois de colar o token",
+       "O token foi colado na linha de comando, não no campo de senha",
+       "Ctrl + C e recomeçar pelo comando de clonar"
+      ],
+      [
+       "Autenticação falhou / senha não suportada",
+       "A colagem não pegou e foi enviada senha vazia, ou foi usada a senha da conta",
+       "Colar de novo pelo botão direito, com o token"
+      ],
+      [
+       "Erro 403, acesso não concedido",
+       "O token foi criado sem a permissão de repositórios",
+       "Gerar outro token marcando a caixa principal de repositórios"
+      ]
+     ],
+     "legenda": "Os três erros que apareceram no case."
+    },
+    {
+     "t": "callout",
+     "kind": "atencao",
+     "titulo": "A caixa certa no token",
+     "text": "No GitHub em português, o caminho é **Configurações → Configurações do desenvolvedor → Tokens de acesso pessoal → Tokens (clássico) → Gerar novo token (clássico)**. Marque a caixa principal **repo** (\"repositório\"), a primeira da lista: ela marca as de baixo. No case, marcar só os itens de baixo gerou o erro 403."
+    }
+   ]
+  },
+  {
+   "titulo": "Passo 4: o instalador",
+   "blocks": [
+    {
+     "t": "p",
+     "text": "Um script faz o resto: pede o endereço do conector e a chave (digitada sem aparecer), gera o segredo do endereço, cria um usuário de sistema sem privilégios, instala o servidor como serviço do **systemd** (religa sozinho se cair ou se a VPS reiniciar) e tenta publicar com HTTPS."
+    },
+    {
+     "t": "code",
+     "lang": "bash",
+     "legenda": "Rodar o instalador.",
+     "code": "bash /opt/conector-mcp/scripts/instalar-conector-vps.sh"
+    },
+    {
+     "t": "p",
+     "text": "No case, o serviço subiu na primeira, mas o certificado de segurança falhou duas vezes, com a mensagem \"alguns desafios falharam\". Um comando de diagnóstico que só lê mostrou o motivo."
+    },
+    {
+     "t": "code",
+     "lang": "bash",
+     "legenda": "Diagnóstico sem alterar nada: serviço, saúde, portas 80/443 e motivo do certificado.",
+     "code": "systemctl is-active conector-mcp; curl -s localhost:8787/saude; echo\nss -ltnp | grep -E ':(80|443) '\ngrep -m3 '\"detail\"' /var/log/letsencrypt/letsencrypt.log"
+    },
+    {
+     "t": "table",
+     "head": [
+      "Tentativa",
+      "O que o certificador disse",
+      "Leitura"
+     ],
+     "rows": [
+      [
+       "mcp.dominio.com.br",
+       "NXDOMAIN: não existe registro DNS",
+       "O subdomínio ainda não tinha sido criado no Registro.br"
+      ],
+      [
+       "Endereço próprio da VPS",
+       "Corpo da resposta grande demais",
+       "Quem respondeu foi o site principal, não o conector"
+      ]
+     ],
+     "legenda": "Dois motivos diferentes para o mesmo aviso."
+    },
+    {
+     "t": "callout",
+     "kind": "pratica",
+     "titulo": "A saída mais simples: usar o cadeado que já existe",
+     "text": "O site da empresa já tinha HTTPS válido no mesmo servidor. Em vez de emitir um certificado novo, bastou ensinar o nginx do site a repassar o caminho /mcp/ para o servidor MCP. O comando fez cópia de segurança, testou a configuração com `nginx -t` e só então recarregou, voltando a original sozinho em caso de erro."
+    },
+    {
+     "t": "code",
+     "lang": "nginx",
+     "legenda": "O trecho acrescentado dentro do bloco do site que escuta na porta 443.",
+     "code": "location /mcp/ {\n    proxy_pass http://127.0.0.1:8787;\n    proxy_http_version 1.1;\n    proxy_set_header Host $host;\n    proxy_buffering off;\n    proxy_read_timeout 180s;\n}"
+    },
+    {
+     "t": "p",
+     "text": "O teste final respondeu `{\"erro\":\"nao_encontrado\"}`. Parece erro, mas era o sinal esperado: quem respondeu foi o conector, recusando um segredo inventado. O site principal teria devolvido uma página HTML."
+    }
+   ]
+  },
+  {
+   "titulo": "Passo 5: ligar no Claude",
+   "blocks": [
+    {
+     "t": "flow",
+     "titulo": "Cadastrar o conector personalizado",
+     "steps": [
+      {
+       "titulo": "Abrir as configurações",
+       "detalhe": "No Claude pelo navegador, menu lateral: Plugins (ou Configurações) → Conectores."
+      },
+      {
+       "titulo": "Adicionar",
+       "detalhe": "Adicionar conector personalizado. Nome reconhecível, por exemplo Sistema da Imobiliária."
+      },
+      {
+       "titulo": "Endereço",
+       "detalhe": "Colar a URL completa, com o segredo no final. Método de login: sem login, porque a chave já está no servidor."
+      },
+      {
+       "titulo": "Conectar",
+       "detalhe": "Clicar em Conectar. \"Não foi possível alcançar\" quase sempre é HTTPS faltando ou endereço incompleto."
+      },
+      {
+       "titulo": "Conversa nova",
+       "detalhe": "Uma conversa só enxerga os conectores que existiam quando ela começou. Abra outra e peça para conferir a situação do sistema."
+      }
+     ]
+    },
+    {
+     "t": "p",
+     "text": "No primeiro uso, o Claude pede permissão para cada ferramenta: uma vez, durante a chamada ou sempre. Liberar \"sempre\" as consultas é razoável; para gravações, a regra combinada foi o Claude repetir o pedido e perguntar se é aquilo mesmo antes de executar."
+    }
+   ]
+  },
+  {
+   "titulo": "Segurança: quem entra por onde",
+   "blocks": [
+    {
+     "t": "p",
+     "text": "O endereço do conector carrega a credencial. Quem tem o endereço opera o sistema com a chave do agente, e a auditoria mostra só o nome do agente, não da pessoa. Por isso ele é **pessoal**."
+    },
+    {
+     "t": "compare",
+     "titulo": "Dois pontos de acesso à IA no mesmo sistema",
+     "criterios": [
+      "Quem usa",
+      "Identidade na auditoria",
+      "Permissões",
+      "Quando usar"
+     ],
+     "opcoes": [
+      {
+       "nome": "Conector pessoal",
+       "valores": [
+        "Só o dono",
+        "Agente: nome da chave",
+        "As áreas da chave",
+        "Operar pelo celular, de qualquer lugar"
+       ]
+      },
+      {
+       "nome": "Chat interno do sistema",
+       "valores": [
+        "Toda a equipe, com o próprio login",
+        "A pessoa que perguntou",
+        "As do cargo de cada um",
+        "Analistas, gerentes e diretores no dia a dia"
+       ]
+      }
+     ]
+    },
+    {
+     "t": "list",
+     "items": [
+      "Não leia o endereço nem a chave em voz alta, nem durante uma chamada de voz.",
+      "Corte a linha do endereço antes de mandar um print da tela.",
+      "Para desligar tudo na hora: pausa geral dos agentes no sistema, ou revogar a chave.",
+      "Gravação exige liberação explícita da produção dos agentes por quem tem autoridade."
+     ]
+    }
+   ]
+  },
+  {
+   "titulo": "O palco: painel ao vivo",
+   "blocks": [
+    {
+     "t": "p",
+     "text": "O agente não move o cursor na tela: ele fala com a API por trás, e o resultado aparece quando a página é atualizada. Para uma apresentação, isso é pouco visível. A solução foi um **painel ao vivo**, servido pelo próprio conector, que mostra cada ação no instante em que acontece: a frase do que está sendo feito, o tipo (consulta ou gravação), a área, o tempo e quantos registros vieram."
+    },
+    {
+     "t": "callout",
+     "kind": "negocio",
+     "titulo": "Mostrar sem expor",
+     "text": "O painel nunca exibe o conteúdo das respostas, como nomes, CPF ou valores de contrato. Tem endereço próprio, diferente do conector, e só permite assistir. Pode ir para o telão sem risco de vazar dado de cliente."
+    },
+    {
+     "t": "p",
+     "text": "Por dentro, é uma página que mantém aberta uma conexão de eventos (Server-Sent Events) com o servidor. Cada chamada de ferramenta registra um evento curto, e todas as telas abertas recebem na hora."
+    }
+   ]
+  }
+ ],
+ "aplicacao": [
+  {
+   "t": "p",
+   "text": "Com o conector, o gestor passa a operar o sistema por conversa: consultar contratos que vencem no mês, listar imóveis disponíveis num bairro, preparar um cadastro para revisão. O ganho não é só velocidade: a mesma API, com a mesma auditoria, atende tela, equipe e agente."
+  },
+  {
+   "t": "callout",
+   "kind": "negocio",
+   "titulo": "O passo a passo também é produto",
+   "text": "Quem domina esse caminho consegue repeti-lo em outras empresas que já têm sistema com API: o desenho é o mesmo, mudam a hospedagem e as ferramentas. Os tropeços desta aula viram o roteiro de suporte."
+  },
+  {
+   "t": "list",
+   "items": [
+    "Comece só com consultas e libere gravação depois de uma semana de uso.",
+    "Revise na auditoria, toda semana, o que o agente fez.",
+    "Mantenha o painel ao vivo aberto nas primeiras semanas: ele mostra como o agente pensa e onde erra."
+   ]
+  }
+ ],
+ "exercicios": [
+  {
+   "enunciado": "Desenhe o mapa do seu próprio sistema no formato da primeira figura: quem pede, ponte e sistema.",
+   "orientacao": "Liste onde o sistema está hospedado, se já existe API, como ela autentica, e se o site já tem HTTPS. Marque o que falta. Cada item faltando vira uma etapa do seu plano."
+  },
+  {
+   "enunciado": "Pratique o terminal sem risco: abra o console web da sua VPS e rode apenas comandos de leitura.",
+   "orientacao": "Teste `hostname`, `df -h` e `systemctl list-units --type=service --state=running`. Copie uma saída com Ctrl + Insert e cole num bloco de notas. Pratique limpar uma linha com Ctrl + C."
+  },
+  {
+   "enunciado": "Crie um token clássico do GitHub com o escopo certo e clone um repositório privado seu numa pasta de teste.",
+   "orientacao": "Use validade de 30 dias. Siga a ordem: comando, usuário, token na senha. Se aparecer 403, confira a caixa principal de repositórios. Apague o token ao terminar."
+  }
+ ],
+ "resumo": [
+  "O servidor MCP é uma camada fina sobre a API do sistema; permissões e auditoria continuam no sistema.",
+  "A chave de agente aparece uma vez: copie pelo botão de copiar, com nome, validade e áreas definidos.",
+  "No terminal do navegador, Ctrl + C cancela; copie com Ctrl + Insert e cole com botão direito.",
+  "Repositório privado exige token clássico com a caixa principal de repositórios marcada; o token entra só no campo de senha.",
+  "Sem HTTPS o Claude não alcança o conector; reaproveitar o cadeado do site com um location /mcp/ no nginx é a saída mais simples.",
+  "O endereço do conector é senha e é pessoal; a equipe usa o chat interno com o próprio login.",
+  "Um painel ao vivo, sem dados pessoais, torna visível o trabalho do agente numa apresentação."
+ ],
+ "quiz": [
+  {
+   "pergunta": "Depois de colar o token do GitHub no terminal, aparece \"comando não encontrado\". O que aconteceu?",
+   "opcoes": [
+    "O token expirou.",
+    "O token foi colado na linha de comando, antes de o Git pedir a senha.",
+    "O repositório foi apagado.",
+    "A VPS está sem internet."
+   ],
+   "correta": 1,
+   "explicacao": "O terminal tentou executar o token como se fosse um comando. A ordem é: comando de clonar, Enter, usuário, Enter e, só quando aparecer o pedido de senha, colar o token."
+  },
+  {
+   "pergunta": "O clone falha com erro 403 mesmo com usuário e token corretos. Qual é a causa mais provável?",
+   "opcoes": [
+    "O token foi criado sem a permissão de repositórios.",
+    "O Git está desatualizado.",
+    "O nome da pasta de destino está errado.",
+    "A VPS precisa ser reiniciada."
+   ],
+   "correta": 0,
+   "explicacao": "O 403 indica autenticação aceita sem permissão para aquele recurso. Num token clássico, é preciso marcar a caixa principal de repositórios para acessar repositórios privados."
+  },
+  {
+   "pergunta": "O teste do conector pelo endereço do site devolve {\"erro\":\"nao_encontrado\"}. Como interpretar?",
+   "opcoes": [
+    "O nginx não foi recarregado.",
+    "O site principal está fora do ar.",
+    "O conector respondeu e recusou um segredo inventado, como esperado.",
+    "A chave de agente foi revogada."
+   ],
+   "correta": 2,
+   "explicacao": "A resposta em JSON veio do servidor MCP, que devolve 404 para qualquer segredo errado. O site principal responderia com uma página HTML."
+  },
+  {
+   "pergunta": "Um diretor também quer usar IA para operar o sistema. Qual é o caminho adequado?",
+   "opcoes": [
+    "Passar para ele o endereço do conector pessoal.",
+    "Criar para ele uma cópia da mesma chave.",
+    "Usar o chat interno do sistema, com o login dele e as permissões do cargo.",
+    "Liberar a pausa geral dos agentes."
+   ],
+   "correta": 2,
+   "explicacao": "O endereço do conector opera com a chave do agente e não identifica a pessoa na auditoria. O chat interno respeita o cargo de cada um e registra quem pediu."
+  },
+  {
+   "pergunta": "Por que o painel ao vivo pode ir para um telão numa apresentação?",
+   "opcoes": [
+    "Porque mostra a ação e a contagem de registros, sem o conteúdo das respostas.",
+    "Porque exige login de sócio para abrir.",
+    "Porque é o mesmo endereço do conector.",
+    "Porque só funciona dentro da rede da empresa."
+   ],
+   "correta": 0,
+   "explicacao": "O painel registra a intenção, o tipo, a área e quantos registros vieram, nunca nomes, CPF ou valores. Tem endereço próprio e só permite assistir."
+  }
+ ],
+ "fontes": [
+  {
+   "titulo": "Claude: custom connectors",
+   "url": "https://claude.com/docs/connectors/custom",
+   "data": "2026-12-09"
+  },
+  {
+   "titulo": "MCP Specification: Streamable HTTP transport",
+   "url": "https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http",
+   "data": "2026-12-09"
+  },
+  {
+   "titulo": "GitHub Docs: Managing your personal access tokens",
+   "url": "https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens",
+   "data": "2026-12-09"
+  },
+  {
+   "titulo": "Let's Encrypt: Challenge Types",
+   "url": "https://letsencrypt.org/docs/challenge-types/",
+   "data": "2026-12-09"
+  },
+  {
+   "titulo": "nginx: ngx_http_proxy_module",
+   "url": "https://nginx.org/en/docs/http/ngx_http_proxy_module.html",
+   "data": "2026-12-09"
+  }
+ ]
+}
